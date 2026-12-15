@@ -1,0 +1,18 @@
+[package]
+name = "video-compressor-desktop"
+version = "1.1.0"
+edition = "2021"
+description = "Video Compressor versi desktop (Rust + egui) — clone ngetes.com/video-compressor: H.264 CRF, batas resolusi & FPS, ffmpeg native"
+license = "MIT"
+
+[dependencies]
+eframe = "0.29.1"
+egui = "0.29.1"
+serde_json = "1.0"
+open = "5"
+rfd = "0.15"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
