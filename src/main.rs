@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 const APP_NAME: &str = "Video Compressor";
-const VERSION: &str = "1.1.0";
+const VERSION: &str = "1.2.0";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -146,6 +146,59 @@ struct VideoInfo {
     fps: f64,
     has_audio: bool,
     size_bytes: u64,
+    codec: String,
+    bitrate_bps: u64, // bitrate total file (video+audio)
+}
+
+impl VideoInfo {
+    fn total_bps(&self) -> f64 {
+        if self.bitrate_bps > 0 {
+            self.bitrate_bps as f64
+        } else if self.duration_secs > 0.0 {
+            self.size_bytes as f64 * 8.0 / self.duration_secs
+        } else {
+            0.0
+        }
+    }
+    /// Bit per piksel sumber — kecil berarti file asli sudah sangat efisien.
+    fn bits_per_pixel(&self) -> f64 {
+        let px = self.width as f64 * self.height as f64 * self.fps.max(1.0);
+        if px > 0.0 { self.total_bps() / px } else { 0.0 }
+    }
+    /// Perkiraan kasar bpp yang dibutuhkan H.264 pada CRF tertentu.
+    fn crf_bpp_need(crf: u32) -> f64 {
+        match crf {
+            0..=18 => 0.30,
+            19..=20 => 0.24,
+            21..=22 => 0.18,
+            23..=24 => 0.14,
+            25..=26 => 0.11,
+            27..=28 => 0.085,
+            29..=30 => 0.065,
+            31..=32 => 0.05,
+            _ => 0.035,
+        }
+    }
+    /// Risiko hasil LEBIH BESAR dari asli: sumber sudah efisien
+    /// (mis. HEVC/AV1 bitrate rendah) tapi CRF menargetkan kualitas
+    /// lebih tinggi daripada yang dimiliki sumber.
+    fn risk_grow(&self, crf: u32) -> bool {
+        let bpp = self.bits_per_pixel();
+        bpp > 0.0 && bpp < Self::crf_bpp_need(crf) * 0.95
+    }
+}
+
+/// "hemat 83,8%" atau "lebih besar 25,0%" — jangan sembunyikan tanda minus.
+fn fmt_saved(in_size: u64, out_size: u64) -> String {
+    if in_size == 0 {
+        return "hemat 0%".to_string();
+    }
+    let pct = (in_size as f64 - out_size as f64) / in_size as f64 * 100.0;
+    if pct >= 0.0 {
+        format!("hemat {pct:.1}%")
+    } else {
+        format!("lebih besar {:.1}%", -pct)
+    }
 }
 
 fn probe(path: &PathBuf) -> Option<VideoInfo> {
@@ -175,9 +228,16 @@ fn probe(path: &PathBuf) -> Option<VideoInfo> {
     {
         info.duration_secs = d;
     }
+    info.bitrate_bps = v
+        .get("format")
+        .and_then(|f| f.get("bit_rate"))
+        .and_then(|b| b.as_str())
+        .and_then(|b| b.parse::<u64>().ok())
+        .unwrap_or(0);
     for s in v.get("streams").and_then(|s| s.as_array()).into_iter().flatten() {
         let ctype = s.get("codec_type").and_then(|c| c.as_str()).unwrap_or("");
         if ctype == "video" && info.width == 0 {
+            info.codec = s.get("codec_name").and_then(|c| c.as_str()).unwrap_or("").to_string();
             info.width = s.get("width").and_then(|w| w.as_u64()).unwrap_or(0) as u32;
             info.height = s.get("height").and_then(|h| h.as_u64()).unwrap_or(0) as u32;
             let fps_s = s
@@ -229,6 +289,7 @@ struct JobSpec {
     output: PathBuf,
     crf: u32,
     preset: String, // veryfast (seperti web) | medium | slow
+    cap_size: bool, // batasi bitrate agar hasil tidak lebih besar dari asli
     max_height: u32, // 0 = asli
     max_fps: u32,    // 0 = asli
     watermark: Option<String>, // None = mati (default; di web selalu nyala)
@@ -288,11 +349,30 @@ fn run_job(spec: JobSpec, tx: Sender<Msg>, cancel: Arc<AtomicBool>) {
         let _ = tx.send(Msg::Finished { success: false, out_size: 0, elapsed: start.elapsed() });
         return;
     };
+    // Batas ukuran: CRF adalah target KUALITAS, bukan target ukuran.
+    // Bila sumber sudah efisien (HEVC/AV1 bitrate rendah), CRF rendah
+    // bisa menghasilkan file LEBIH BESAR dari aslinya. Dengan -maxrate
+    // sebesar ±90% bitrate sumber, hasil dijamin tidak membengkak.
+    let cap_kbps: Option<u64> = if spec.cap_size && spec.info.total_bps() > 0.0 {
+        let audio_kbps: u64 = if spec.info.has_audio { 96 } else { 0 };
+        let total_kbps = (spec.info.total_bps() / 1000.0 * 0.90) as u64;
+        Some(total_kbps.saturating_sub(audio_kbps).max(100))
+    } else {
+        None
+    };
+    if let Some(k) = cap_kbps {
+        let _ = tx.send(Msg::Log(format!(
+            "Batas ukuran aktif: bitrate video maks {k} kbps (±90% file asli) agar hasil tidak lebih besar."
+        )));
+    }
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-y", "-i"])
         .arg(&spec.input)
         .args(["-c:v", "libx264", "-preset", &spec.preset])
         .args(["-crf", &spec.crf.to_string()]);
+    if let Some(k) = cap_kbps {
+        cmd.args(["-maxrate", &format!("{k}k"), "-bufsize", &format!("{}k", k * 2)]);
+    }
     if !vf.is_empty() {
         cmd.args(["-vf", &vf.join(",")]);
     }
@@ -406,6 +486,7 @@ struct App {
     info: Option<VideoInfo>,
     crf: u32,
     preset_idx: usize, // 0=Cepat veryfast, 1=Seimbang medium, 2=Tajam slow
+    cap_size: bool,    // default nyala: hasil tidak boleh lebih besar dari asli
     max_height: u32, // 0 = asli
     max_fps: u32,    // 0 = asli
     watermark: bool, // default mati (di web selalu nyala)
@@ -430,6 +511,7 @@ impl Default for App {
             info: None,
             crf: 28,
             preset_idx: 1,
+            cap_size: true,
             max_height: 0,
             max_fps: 0,
             watermark: false,
@@ -473,13 +555,15 @@ impl App {
         self.eta = None;
         if let Some(info) = &self.info {
             self.log.push(format!(
-                "Dipilih: {} — {} · {} · {}x{} @ {:.0} fps",
+                "Dipilih: {} — {} · {} · {}x{} @ {:.0} fps · {} · {:.1} Mbps",
                 p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
                 fmt_size(info.size_bytes),
                 fmt_secs(info.duration_secs),
                 info.width,
                 info.height,
                 info.fps,
+                if info.codec.is_empty() { "?".to_string() } else { info.codec.to_uppercase() },
+                info.total_bps() / 1_000_000.0,
             ));
         } else {
             self.error = Some("Tidak bisa membaca info video (ffprobe gagal). Pastikan file-nya video yang valid.".to_string());
@@ -500,7 +584,7 @@ impl App {
             None
         };
         let preset = ["veryfast", "medium", "slow"][self.preset_idx.min(2)].to_string();
-        let spec = JobSpec { input, output: output.clone(), crf: self.crf, preset, max_height: self.max_height, max_fps: self.max_fps, watermark, info };
+        let spec = JobSpec { input, output: output.clone(), crf: self.crf, preset, cap_size: self.cap_size, max_height: self.max_height, max_fps: self.max_fps, watermark, info };
         let (tx, rx) = channel::<Msg>();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel2 = cancel.clone();
@@ -566,17 +650,12 @@ impl App {
                 self.progress = 1.0;
                 self.result = Some((out_path.clone(), out_size, elapsed));
                 if let Some(info) = &self.info {
-                    let saved = if info.size_bytes > out_size {
-                        (info.size_bytes - out_size) as f64 / info.size_bytes as f64 * 100.0
-                    } else {
-                        0.0
-                    };
                     self.log.push(format!(
-                        "Selesai dalam {} — {} → {} (hemat {:.1}%)",
+                        "Selesai dalam {} — {} → {} ({})",
                         fmt_clock(elapsed),
                         fmt_size(info.size_bytes),
                         fmt_size(out_size),
-                        saved
+                        fmt_saved(info.size_bytes, out_size)
                     ));
                 }
             } else {
@@ -619,13 +698,15 @@ impl eframe::App for App {
             // Zona pilih file.
             let file_label = match (&self.input, &self.info) {
                 (Some(p), Some(info)) => format!(
-                    "📹 {}\n{} · {} · {}x{} @ {:.0} fps",
+                    "📹 {}\n{} · {} · {}x{} @ {:.0} fps · {} · {:.1} Mbps",
                     p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
                     fmt_size(info.size_bytes),
                     fmt_secs(info.duration_secs),
                     info.width,
                     info.height,
                     info.fps,
+                    if info.codec.is_empty() { "?".to_string() } else { info.codec.to_uppercase() },
+                    info.total_bps() / 1_000_000.0,
                 ),
                 (Some(p), None) => format!("📹 {}", p.display()),
                 _ => "🎬 Klik atau seret video ke sini".to_string(),
@@ -653,6 +734,35 @@ impl eframe::App for App {
                     ui.radio_value(&mut self.preset_idx, i, *label);
                 }
             });
+            ui.add_space(4.0);
+
+            // Batas ukuran + peringatan hasil bisa membesar.
+            ui.checkbox(&mut self.cap_size, "Batasi agar hasil tidak lebih besar dari file asli");
+            if let Some(info) = &self.info {
+                if info.risk_grow(self.crf) {
+                    if self.cap_size {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(220, 160, 40),
+                            format!(
+                                "⚠ File asli sudah efisien ({} {:.1} Mbps) — CRF {} tanpa batas bisa membuat hasil LEBIH BESAR. Batas ukuran aktif: hasil dibatasi ±90% file asli, kualitas mengikuti batas itu. Untuk hemat lebih besar, naikkan CRF ke 28+.",
+                                if info.codec.is_empty() { "?".to_string() } else { info.codec.to_uppercase() },
+                                info.total_bps() / 1_000_000.0,
+                                self.crf
+                            ),
+                        );
+                    } else {
+                        ui.colored_label(
+                            egui::Color32::RED,
+                            format!(
+                                "⚠ File asli sudah efisien ({} {:.1} Mbps) — CRF {} kemungkinan membuat hasil LEBIH BESAR dari aslinya. Aktifkan batas ukuran di atas atau naikkan CRF ke 28+.",
+                                if info.codec.is_empty() { "?".to_string() } else { info.codec.to_uppercase() },
+                                info.total_bps() / 1_000_000.0,
+                                self.crf
+                            ),
+                        );
+                    }
+                }
+            }
             ui.add_space(4.0);
 
             // Resolusi.
@@ -738,15 +848,11 @@ impl eframe::App for App {
             if let (Some((out, out_size, elapsed)), Some(info)) =
                 (&self.result, &self.info)
             {
-                let saved_pct = if info.size_bytes > *out_size {
-                    (info.size_bytes - *out_size) as f64 / info.size_bytes as f64 * 100.0
-                } else {
-                    0.0
-                };
+                let saved_txt = fmt_saved(info.size_bytes, *out_size);
                 ui.separator();
                 ui.heading("Selesai");
                 ui.label(format!("Sebelum: {}", fmt_size(info.size_bytes)));
-                ui.label(format!("Sesudah: {}  (hemat {:.1}%)", fmt_size(*out_size), saved_pct));
+                ui.label(format!("Sesudah: {}  ({})", fmt_size(*out_size), saved_txt));
                 ui.label(format!("Waktu: {} · File: {}", fmt_clock(*elapsed), out.display()));
             }
 
@@ -796,6 +902,8 @@ fn cli_mode(args: &[String]) -> Option<i32> {
                 println!("fps: {:.2}", info.fps);
                 println!("audio: {}", if info.has_audio { "ada" } else { "tidak ada" });
                 println!("ukuran: {} ({} byte)", fmt_size(info.size_bytes), info.size_bytes);
+                println!("codec: {}", if info.codec.is_empty() { "?".to_string() } else { info.codec.to_uppercase() });
+                println!("bitrate: {:.1} Mbps", info.total_bps() / 1_000_000.0);
                 Some(0)
             }
             None => {
@@ -805,7 +913,7 @@ fn cli_mode(args: &[String]) -> Option<i32> {
         }
     } else if let Some(i) = args.iter().position(|a| a == "--compress") {
         let Some(file) = args.get(i + 1).cloned() else {
-            eprintln!("Pakai: --compress <file video> [--crf N] [--preset cepat|seimbang|tajam] [--res N] [--fps N] [-o out] [--watermark \"teks\"]");
+            eprintln!("Pakai: --compress <file video> [--crf N] [--preset cepat|seimbang|tajam] [--res N] [--fps N] [-o out] [--watermark \"teks\"] [--no-cap]");
             return Some(2);
         };
         let input = PathBuf::from(&file);
@@ -815,8 +923,14 @@ fn cli_mode(args: &[String]) -> Option<i32> {
         let mut fps = 0u32;
         let mut out: Option<PathBuf> = None;
         let mut watermark: Option<String> = None;
+        let mut cap_size = true;
         let mut j = i + 2;
         while j < args.len() {
+            if args[j] == "--no-cap" {
+                cap_size = false;
+                j += 1;
+                continue;
+            }
             match args[j].as_str() {
                 "--crf" => crf = args.get(j + 1).and_then(|v| v.parse().ok()).unwrap_or(28),
                 "--preset" => {
@@ -840,7 +954,7 @@ fn cli_mode(args: &[String]) -> Option<i32> {
             return Some(1);
         };
         let output = out.unwrap_or_else(|| output_path(&input));
-        let spec = JobSpec { input: input.clone(), output: output.clone(), crf, preset, max_height: res, max_fps: fps, watermark, info: info.clone() };
+        let spec = JobSpec { input: input.clone(), output: output.clone(), crf, preset, cap_size, max_height: res, max_fps: fps, watermark, info: info.clone() };
         let (tx, rx) = channel::<Msg>();
         let cancel = Arc::new(AtomicBool::new(false));
         std::thread::spawn(move || run_job(spec, tx, cancel));
@@ -864,11 +978,11 @@ fn cli_mode(args: &[String]) -> Option<i32> {
         }
         match result {
             Some((true, out_size, elapsed)) => {
-                println!("Selesai dalam {} — {} → {} (hemat {:.1}%)",
+                println!("Selesai dalam {} — {} → {} ({})",
                     fmt_clock(elapsed),
                     fmt_size(info.size_bytes),
                     fmt_size(out_size),
-                    if info.size_bytes > out_size { (info.size_bytes - out_size) as f64 / info.size_bytes as f64 * 100.0 } else { 0.0 });
+                    fmt_saved(info.size_bytes, out_size));
                 println!("File: {}", output.display());
                 Some(0)
             }
