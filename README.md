@@ -9,8 +9,10 @@ Jalankan: `cargo run --release` (butuh ffmpeg terpasang).
 v1.2: info codec/bitrate sumber, peringatan bila hasil berisiko lebih besar
 dari file asli (sumber sudah efisien seperti HEVC bitrate rendah + CRF
 rendah), dan opsi batas ukuran (default nyala) agar hasil tidak membengkak.
+v1.2.1: batas ukuran diperbaiki untuk klip pendek (bufsize 1x maxrate,
+batas menyesuaikan durasi, target hasil <=94% file asli).
 
 Catatan: repo ini hanya berisi source teks; zip rilis biner tidak ikut terunggah.
 
 Checksum rilis terakhir (16 Des 2026):
-- `video-compressor-desktop-v1.2.zip` — sha256 `a10dee5c3474ed62529e7b37f8cd38a28d1789da6caa2a09dee54ee1e9494878`
+- `video-compressor-desktop-v1.2.1.zip` — sha256 `ba5aaa9b52f87427250d19d7d58b2e86eb2792a126ac087fac5e5c6d9c7c1f64`

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 const APP_NAME: &str = "Video Compressor";
-const VERSION: &str = "1.2.0";
+const VERSION: &str = "1.2.1";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -351,18 +351,34 @@ fn run_job(spec: JobSpec, tx: Sender<Msg>, cancel: Arc<AtomicBool>) {
     };
     // Batas ukuran: CRF adalah target KUALITAS, bukan target ukuran.
     // Bila sumber sudah efisien (HEVC/AV1 bitrate rendah), CRF rendah
-    // bisa menghasilkan file LEBIH BESAR dari aslinya. Dengan -maxrate
-    // sebesar ±90% bitrate sumber, hasil dijamin tidak membengkak.
+    // bisa menghasilkan file LEBIH BESAR dari aslinya.
+    //
+    // v1.2 memakai -maxrate ±90% bitrate sumber dengan -bufsize 2x.
+    // Itu cukup untuk file panjang, tapi pada klip PENDEK burst VBV
+    // di awal (terukur ±setengah bufsize) belum sempat teramortisasi:
+    // klip HEVC 6 detik dengan batas aktif tetap jadi lebih besar 4,5%.
+    // v1.2.1: bufsize diperkecil jadi 1x maxrate, dan untuk klip
+    // pendek maxrate diturunkan lagi mengikuti durasi, dengan target
+    // total hasil <=94% file asli setelah burst diperhitungkan.
+    // File panjang tetap ±90% seperti v1.2.
     let cap_kbps: Option<u64> = if spec.cap_size && spec.info.total_bps() > 0.0 {
-        let audio_kbps: u64 = if spec.info.has_audio { 96 } else { 0 };
-        let total_kbps = (spec.info.total_bps() / 1000.0 * 0.90) as u64;
-        Some(total_kbps.saturating_sub(audio_kbps).max(100))
+        let audio_kbps: f64 = if spec.info.has_audio { 96.0 } else { 0.0 };
+        let total_kbps = spec.info.total_bps() / 1000.0;
+        let cap90 = 0.90 * total_kbps - audio_kbps;
+        let dur = spec.info.duration_secs;
+        let cap = if dur > 0.0 {
+            let short_cap = (0.94 * total_kbps * dur - audio_kbps * dur) / (dur + 0.5);
+            cap90.min(short_cap)
+        } else {
+            cap90
+        };
+        Some((cap.max(100.0)) as u64)
     } else {
         None
     };
     if let Some(k) = cap_kbps {
         let _ = tx.send(Msg::Log(format!(
-            "Batas ukuran aktif: bitrate video maks {k} kbps (±90% file asli) agar hasil tidak lebih besar."
+            "Batas ukuran aktif: bitrate video maks {k} kbps agar hasil tidak lebih besar dari file asli (±90%; klip pendek dibatasi lebih ketat)."
         )));
     }
     let mut cmd = Command::new(ffmpeg);
@@ -371,7 +387,7 @@ fn run_job(spec: JobSpec, tx: Sender<Msg>, cancel: Arc<AtomicBool>) {
         .args(["-c:v", "libx264", "-preset", &spec.preset])
         .args(["-crf", &spec.crf.to_string()]);
     if let Some(k) = cap_kbps {
-        cmd.args(["-maxrate", &format!("{k}k"), "-bufsize", &format!("{}k", k * 2)]);
+        cmd.args(["-maxrate", &format!("{k}k"), "-bufsize", &format!("{k}k")]);
     }
     if !vf.is_empty() {
         cmd.args(["-vf", &vf.join(",")]);
@@ -744,7 +760,7 @@ impl eframe::App for App {
                         ui.colored_label(
                             egui::Color32::from_rgb(220, 160, 40),
                             format!(
-                                "⚠ File asli sudah efisien ({} {:.1} Mbps) — CRF {} tanpa batas bisa membuat hasil LEBIH BESAR. Batas ukuran aktif: hasil dibatasi ±90% file asli, kualitas mengikuti batas itu. Untuk hemat lebih besar, naikkan CRF ke 28+.",
+                                "⚠ File asli sudah efisien ({} {:.1} Mbps) — CRF {} tanpa batas bisa membuat hasil LEBIH BESAR. Batas ukuran aktif: hasil dibatasi agar tidak lebih besar dari file asli (±90%, klip pendek lebih ketat), kualitas mengikuti batas itu. Untuk hemat lebih besar, naikkan CRF ke 28+.",
                                 if info.codec.is_empty() { "?".to_string() } else { info.codec.to_uppercase() },
                                 info.total_bps() / 1_000_000.0,
                                 self.crf
