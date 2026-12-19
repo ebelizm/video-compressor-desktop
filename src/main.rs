@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 const APP_NAME: &str = "Video Compressor";
-const VERSION: &str = "1.2.1";
+const VERSION: &str = "1.3.0";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -294,9 +294,18 @@ struct JobSpec {
     max_fps: u32,    // 0 = asli
     watermark: Option<String>, // None = mati (default; di web selalu nyala)
     info: VideoInfo,
+    sample_secs: f64, // 0 = encode penuh; >0 = uji potongan tengah sepanjang ini
 }
 
 fn output_path(input: &PathBuf) -> PathBuf {
+    output_path_suffix(input, "compressed")
+}
+
+fn sample_output_path(input: &PathBuf) -> PathBuf {
+    output_path_suffix(input, "sample30")
+}
+
+fn output_path_suffix(input: &PathBuf, suffix: &str) -> PathBuf {
     let stem = input
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -308,15 +317,24 @@ fn output_path(input: &PathBuf) -> PathBuf {
     let mut n = 0;
     loop {
         let name = if n == 0 {
-            format!("{stem}-compressed.mp4")
+            format!("{stem}-{suffix}.mp4")
         } else {
-            format!("{stem}-compressed-{n}.mp4")
+            format!("{stem}-{suffix}-{n}.mp4")
         };
         let p = dir.join(name);
         if !p.exists() {
             return p;
         }
         n += 1;
+    }
+}
+
+/// Panjang potongan uji yang benar-benar di-encode (tidak melebihi durasi).
+fn actual_sample_secs(info: &VideoInfo, sample_secs: f64) -> f64 {
+    if sample_secs > 0.0 && info.duration_secs > 0.0 {
+        sample_secs.min(info.duration_secs)
+    } else {
+        0.0
     }
 }
 
@@ -381,8 +399,28 @@ fn run_job(spec: JobSpec, tx: Sender<Msg>, cancel: Arc<AtomicBool>) {
             "Batas ukuran aktif: bitrate video maks {k} kbps agar hasil tidak lebih besar dari file asli (±90%; klip pendek dibatasi lebih ketat)."
         )));
     }
+    // Uji potongan: ambil dari TENGAH file (awal sering berupa intro/logo
+    // yang tidak mewakili isi), dengan pengaturan persis seperti encode penuh
+    // termasuk batas ukurannya, supaya perkiraannya jujur.
+    let sample = actual_sample_secs(&spec.info, spec.sample_secs);
+    let sample_start = if sample > 0.0 {
+        ((spec.info.duration_secs - sample) / 2.0).max(0.0)
+    } else {
+        0.0
+    };
+    if sample > 0.0 {
+        let _ = tx.send(Msg::Log(format!(
+            "Mode uji: encode {:.0} detik dari tengah file (mulai {}) dengan pengaturan yang sama seperti encode penuh.",
+            sample,
+            fmt_secs(sample_start)
+        )));
+    }
     let mut cmd = Command::new(ffmpeg);
-    cmd.args(["-y", "-i"])
+    cmd.arg("-y");
+    if sample > 0.0 {
+        cmd.args(["-ss", &format!("{sample_start:.3}")]);
+    }
+    cmd.arg("-i")
         .arg(&spec.input)
         .args(["-c:v", "libx264", "-preset", &spec.preset])
         .args(["-crf", &spec.crf.to_string()]);
@@ -396,6 +434,9 @@ fn run_job(spec: JobSpec, tx: Sender<Msg>, cancel: Arc<AtomicBool>) {
         cmd.args(["-c:a", "aac", "-b:a", "96k"]);
     } else {
         cmd.args(["-an"]);
+    }
+    if sample > 0.0 {
+        cmd.args(["-t", &format!("{sample:.3}")]);
     }
     cmd.args(["-movflags", "+faststart"])
         .args(["-progress", "pipe:1", "-nostats"])
@@ -427,7 +468,8 @@ fn run_job(spec: JobSpec, tx: Sender<Msg>, cancel: Arc<AtomicBool>) {
     // (quirk lama ffmpeg: nilainya sama dengan out_time_us), jadi pembagi
     // harus durasi dalam mikrodetik, bukan milidetik.
     let tx_p = tx.clone();
-    let duration_us = (spec.info.duration_secs * 1_000_000.0).max(1.0);
+    let job_secs = if sample > 0.0 { sample } else { spec.info.duration_secs };
+    let duration_us = (job_secs * 1_000_000.0).max(1.0);
     if let Some(stdout) = child.stdout.take() {
         std::thread::spawn(move || {
             let reader = BufReader::new(stdout);
@@ -516,6 +558,8 @@ struct App {
     rx: Option<Receiver<Msg>>,
     log: Vec<String>,
     result: Option<(PathBuf, u64, Duration)>, // output, size, elapsed
+    result_is_sample: bool,
+    running_sample: bool,
     error: Option<String>,
 }
 
@@ -541,6 +585,8 @@ impl Default for App {
             rx: None,
             log: vec!["Siap. Pilih atau seret video ke sini.".to_string()],
             result: None,
+            result_is_sample: false,
+            running_sample: false,
             error: None,
         }
     }
@@ -566,6 +612,7 @@ impl App {
         self.input = Some(p.clone());
         self.info = probe(&p);
         self.result = None;
+        self.result_is_sample = false;
         self.error = None;
         self.progress = 0.0;
         self.eta = None;
@@ -586,21 +633,21 @@ impl App {
         }
     }
 
-    fn start(&mut self) {
+    fn start(&mut self, sample: bool) {
         let Some(input) = self.input.clone() else { return };
         let Some(info) = self.info.clone() else { return };
         if self.ffmpeg.is_none() {
             self.error = Some("ffmpeg tidak ditemukan di sistem. Instal ffmpeg dulu (mis. sudo apt install ffmpeg), lalu buka lagi aplikasi ini.".to_string());
             return;
         }
-        let output = output_path(&input);
+        let output = if sample { sample_output_path(&input) } else { output_path(&input) };
         let watermark = if self.watermark && !self.watermark_text.trim().is_empty() {
             Some(self.watermark_text.trim().to_string())
         } else {
             None
         };
         let preset = ["veryfast", "medium", "slow"][self.preset_idx.min(2)].to_string();
-        let spec = JobSpec { input, output: output.clone(), crf: self.crf, preset, cap_size: self.cap_size, max_height: self.max_height, max_fps: self.max_fps, watermark, info };
+        let spec = JobSpec { input, output: output.clone(), crf: self.crf, preset, cap_size: self.cap_size, max_height: self.max_height, max_fps: self.max_fps, watermark, info, sample_secs: if sample { 30.0 } else { 0.0 } };
         let (tx, rx) = channel::<Msg>();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel2 = cancel.clone();
@@ -611,9 +658,11 @@ impl App {
         self.speed = 0.0;
         self.eta = None;
         self.result = None;
+        self.result_is_sample = sample;
+        self.running_sample = sample;
         self.error = None;
         self.job_start = Some(Instant::now());
-        self.log.push(format!("Mulai kompresi → {}", output.display()));
+        self.log.push(format!("{} → {}", if sample { "Mulai uji 30 detik" } else { "Mulai kompresi" }, output.display()));
         std::thread::spawn(move || run_job(spec, tx, cancel2));
     }
 
@@ -632,7 +681,8 @@ impl App {
                             }
                             if let Some(info) = &self.info {
                                 if el.as_secs_f64() > 0.0 {
-                                    self.speed = (f * info.duration_secs) / el.as_secs_f64();
+                                    let job_secs = if self.running_sample { actual_sample_secs(info, 30.0) } else { info.duration_secs };
+                                    self.speed = (f * job_secs) / el.as_secs_f64();
                                 }
                             }
                         }
@@ -661,18 +711,44 @@ impl App {
                     .log
                     .iter()
                     .rev()
-                    .find_map(|l| l.strip_prefix("Mulai kompresi → ").map(|s| PathBuf::from(s.trim())))
+                    .find_map(|l| l.strip_prefix("Mulai kompresi → ").or_else(|| l.strip_prefix("Mulai uji 30 detik → ")).map(|s| PathBuf::from(s.trim())))
                     .unwrap_or_else(|| output_path(self.input.as_ref().unwrap()));
                 self.progress = 1.0;
                 self.result = Some((out_path.clone(), out_size, elapsed));
                 if let Some(info) = &self.info {
-                    self.log.push(format!(
-                        "Selesai dalam {} — {} → {} ({})",
-                        fmt_clock(elapsed),
-                        fmt_size(info.size_bytes),
-                        fmt_size(out_size),
-                        fmt_saved(info.size_bytes, out_size)
-                    ));
+                    if self.result_is_sample {
+                        let sample = actual_sample_secs(info, 30.0);
+                        if sample > 0.0 && info.duration_secs > sample {
+                            let ratio = info.duration_secs / sample;
+                            let est_size = (out_size as f64 * ratio) as u64;
+                            let est_time = Duration::from_secs_f64(elapsed.as_secs_f64() * ratio);
+                            self.log.push(format!(
+                                "Uji {:.0} detik selesai dalam {} — perkiraan encode penuh: {} → ±{} ({}), waktu ±{}. Perkiraan dari potongan tengah, hasil akhir bisa berbeda.",
+                                sample,
+                                fmt_clock(elapsed),
+                                fmt_size(info.size_bytes),
+                                fmt_size(est_size),
+                                fmt_saved(info.size_bytes, est_size),
+                                fmt_clock(est_time)
+                            ));
+                        } else {
+                            self.log.push(format!(
+                                "Uji selesai dalam {} — {} → {} ({})",
+                                fmt_clock(elapsed),
+                                fmt_size(info.size_bytes),
+                                fmt_size(out_size),
+                                fmt_saved(info.size_bytes, out_size)
+                            ));
+                        }
+                    } else {
+                        self.log.push(format!(
+                            "Selesai dalam {} — {} → {} ({})",
+                            fmt_clock(elapsed),
+                            fmt_size(info.size_bytes),
+                            fmt_size(out_size),
+                            fmt_saved(info.size_bytes, out_size)
+                        ));
+                    }
                 }
             } else {
                 self.error = Some("Kompresi gagal — lihat log untuk detail ffmpeg.".to_string());
@@ -824,7 +900,13 @@ impl eframe::App for App {
                     .add_enabled(can_start, egui::Button::new("▶  Kompres"))
                     .clicked()
                 {
-                    self.start();
+                    self.start(false);
+                }
+                if ui
+                    .add_enabled(can_start, egui::Button::new("Uji 30 detik dulu"))
+                    .clicked()
+                {
+                    self.start(true);
                 }
                 if self.running {
                     if ui.button("✕  Batalkan").clicked() {
@@ -864,12 +946,36 @@ impl eframe::App for App {
             if let (Some((out, out_size, elapsed)), Some(info)) =
                 (&self.result, &self.info)
             {
-                let saved_txt = fmt_saved(info.size_bytes, *out_size);
                 ui.separator();
-                ui.heading("Selesai");
-                ui.label(format!("Sebelum: {}", fmt_size(info.size_bytes)));
-                ui.label(format!("Sesudah: {}  ({})", fmt_size(*out_size), saved_txt));
-                ui.label(format!("Waktu: {} · File: {}", fmt_clock(*elapsed), out.display()));
+                if self.result_is_sample {
+                    let sample = actual_sample_secs(info, 30.0);
+                    ui.heading("Hasil uji 30 detik");
+                    ui.label(format!("Sebelum: {}", fmt_size(info.size_bytes)));
+                    if sample > 0.0 && info.duration_secs > sample {
+                        let ratio = info.duration_secs / sample;
+                        let est_size = (*out_size as f64 * ratio) as u64;
+                        let est_time = Duration::from_secs_f64(elapsed.as_secs_f64() * ratio);
+                        ui.label(format!(
+                            "Perkiraan hasil penuh: ±{}  ({})",
+                            fmt_size(est_size),
+                            fmt_saved(info.size_bytes, est_size)
+                        ));
+                        ui.label(format!(
+                            "Perkiraan waktu encode penuh: ±{} (uji ini {} · potongan tengah, hasil akhir bisa berbeda)",
+                            fmt_clock(est_time),
+                            fmt_clock(*elapsed)
+                        ));
+                    } else {
+                        ui.label(format!("Sesudah: {}  ({})", fmt_size(*out_size), fmt_saved(info.size_bytes, *out_size)));
+                    }
+                    ui.label(format!("File uji: {}", out.display()));
+                } else {
+                    let saved_txt = fmt_saved(info.size_bytes, *out_size);
+                    ui.heading("Selesai");
+                    ui.label(format!("Sebelum: {}", fmt_size(info.size_bytes)));
+                    ui.label(format!("Sesudah: {}  ({})", fmt_size(*out_size), saved_txt));
+                    ui.label(format!("Waktu: {} · File: {}", fmt_clock(*elapsed), out.display()));
+                }
             }
 
             // Log.
@@ -929,7 +1035,7 @@ fn cli_mode(args: &[String]) -> Option<i32> {
         }
     } else if let Some(i) = args.iter().position(|a| a == "--compress") {
         let Some(file) = args.get(i + 1).cloned() else {
-            eprintln!("Pakai: --compress <file video> [--crf N] [--preset cepat|seimbang|tajam] [--res N] [--fps N] [-o out] [--watermark \"teks\"] [--no-cap]");
+            eprintln!("Pakai: --compress <file video> [--crf N] [--preset cepat|seimbang|tajam] [--res N] [--fps N] [-o out] [--watermark \"teks\"] [--no-cap] [--sample 30]");
             return Some(2);
         };
         let input = PathBuf::from(&file);
@@ -940,6 +1046,7 @@ fn cli_mode(args: &[String]) -> Option<i32> {
         let mut out: Option<PathBuf> = None;
         let mut watermark: Option<String> = None;
         let mut cap_size = true;
+        let mut sample_secs = 0.0f64;
         let mut j = i + 2;
         while j < args.len() {
             if args[j] == "--no-cap" {
@@ -961,6 +1068,7 @@ fn cli_mode(args: &[String]) -> Option<i32> {
                 "--fps" => fps = args.get(j + 1).and_then(|v| v.parse().ok()).unwrap_or(0),
                 "-o" => out = args.get(j + 1).map(PathBuf::from),
                 "--watermark" => watermark = args.get(j + 1).cloned(),
+                "--sample" => sample_secs = args.get(j + 1).and_then(|v| v.parse().ok()).unwrap_or(30.0),
                 _ => {}
             }
             j += 2;
@@ -969,8 +1077,8 @@ fn cli_mode(args: &[String]) -> Option<i32> {
             eprintln!("Tidak bisa membaca info video: {file}");
             return Some(1);
         };
-        let output = out.unwrap_or_else(|| output_path(&input));
-        let spec = JobSpec { input: input.clone(), output: output.clone(), crf, preset, cap_size, max_height: res, max_fps: fps, watermark, info: info.clone() };
+        let output = out.unwrap_or_else(|| if sample_secs > 0.0 { sample_output_path(&input) } else { output_path(&input) });
+        let spec = JobSpec { input: input.clone(), output: output.clone(), crf, preset, cap_size, max_height: res, max_fps: fps, watermark, info: info.clone(), sample_secs };
         let (tx, rx) = channel::<Msg>();
         let cancel = Arc::new(AtomicBool::new(false));
         std::thread::spawn(move || run_job(spec, tx, cancel));
@@ -994,11 +1102,25 @@ fn cli_mode(args: &[String]) -> Option<i32> {
         }
         match result {
             Some((true, out_size, elapsed)) => {
-                println!("Selesai dalam {} — {} → {} ({})",
-                    fmt_clock(elapsed),
-                    fmt_size(info.size_bytes),
-                    fmt_size(out_size),
-                    fmt_saved(info.size_bytes, out_size));
+                let sample = actual_sample_secs(&info, sample_secs);
+                if sample > 0.0 && info.duration_secs > sample {
+                    let ratio = info.duration_secs / sample;
+                    let est_size = (out_size as f64 * ratio) as u64;
+                    let est_time = Duration::from_secs_f64(elapsed.as_secs_f64() * ratio);
+                    println!("Uji {:.0} detik selesai dalam {} — perkiraan encode penuh: {} → ±{} ({}), waktu ±{}. Perkiraan dari potongan tengah, hasil akhir bisa berbeda.",
+                        sample,
+                        fmt_clock(elapsed),
+                        fmt_size(info.size_bytes),
+                        fmt_size(est_size),
+                        fmt_saved(info.size_bytes, est_size),
+                        fmt_clock(est_time));
+                } else {
+                    println!("Selesai dalam {} — {} → {} ({})",
+                        fmt_clock(elapsed),
+                        fmt_size(info.size_bytes),
+                        fmt_size(out_size),
+                        fmt_saved(info.size_bytes, out_size));
+                }
                 println!("File: {}", output.display());
                 Some(0)
             }

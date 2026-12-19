@@ -11,8 +11,11 @@ dari file asli (sumber sudah efisien seperti HEVC bitrate rendah + CRF
 rendah), dan opsi batas ukuran (default nyala) agar hasil tidak membengkak.
 v1.2.1: batas ukuran diperbaiki untuk klip pendek (bufsize 1x maxrate,
 batas menyesuaikan durasi, target hasil <=94% file asli).
+v1.3.0: tombol "Uji 30 detik dulu" — encode potongan 30 detik dari tengah
+file dengan pengaturan terpilih, simpan sebagai -sample30.mp4, dan tampilkan
+perkiraan ukuran serta waktu encode penuh sebelum encode sungguhan.
 
 Catatan: repo ini hanya berisi source teks; zip rilis biner tidak ikut terunggah.
 
-Checksum rilis terakhir (16 Des 2026):
-- `video-compressor-desktop-v1.2.1.zip` — sha256 `ba5aaa9b52f87427250d19d7d58b2e86eb2792a126ac087fac5e5c6d9c7c1f64`
+Checksum rilis terakhir (17 Des 2026):
+- `video-compressor-desktop-v1.3.0.zip` — sha256 `6cc35582bd6f2701ca590b24dd6a8fed9552932fcc06d01c25c1266db6eba988`
